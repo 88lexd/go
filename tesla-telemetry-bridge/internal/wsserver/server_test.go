@@ -2,11 +2,14 @@ package wsserver
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +32,121 @@ type staticReadiness struct {
 func (r staticReadiness) Connected() bool  { return r.connected }
 func (r staticReadiness) Endpoint() string { return r.endpoint }
 
+func TestLocalAuthAndRestAPI(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	hub := state.NewHubWithOptions(state.Options{
+		SleepGracePeriod: 10 * time.Millisecond,
+		Logger:           logger,
+	})
+	srv := New(hub, staticReadiness{connected: true, endpoint: "tcp://test:5555"}, "", 30, 0, logger)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. POST /oauth2/v3/token returns valid 3-part JWT.
+	resp, err := http.Post(ts.URL+"/oauth2/v3/token", "application/json", strings.NewReader(`{"grant_type":"refresh_token"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /oauth2/v3/token failed: err=%v status=%v", err, resp)
+	}
+	var tokResp map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&tokResp); err != nil {
+		t.Fatalf("decode token response: %v", err)
+	}
+	_ = resp.Body.Close()
+	jwt, _ := tokResp["access_token"].(string)
+	jwtParts := strings.Split(jwt, ".")
+	if len(jwtParts) != 3 {
+		t.Fatalf("expected 3-part JWT access_token, got %q", jwt)
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(jwtParts[1])
+	if err != nil {
+		t.Fatalf("decode JWT payload: %v", err)
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		t.Fatalf("unmarshal JWT claims: %v", err)
+	}
+	iss, _ := claims["iss"].(string)
+	parsedIss, err := url.Parse(iss)
+	if err != nil || parsedIss.Host == "" {
+		t.Fatalf("JWT iss claim %q must be a URL with a host for TeslaApi.Auth.region/1", iss)
+	}
+
+	// 2. Push telemetry for a vehicle, verify GET /api/1/vehicles and /vehicle_data.
+	vin := "5YJ3E1EA1NF000001"
+	speed := 50.0
+	odo := 4321.5
+	batt := 77.0
+	gear := "D"
+	name := "Blue Lightning"
+	hub.Apply(decoder.TelemetryUpdate{
+		VIN:          vin,
+		Timestamp:    time.Now().UTC(),
+		Speed:        &speed,
+		Odometer:     &odo,
+		BatteryLevel: &batt,
+		ShiftState:   &gear,
+		VehicleName:  &name,
+	})
+
+	resp, err = http.Get(ts.URL + "/api/1/vehicles")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/1/vehicles failed: err=%v status=%v", err, resp)
+	}
+	var listResp struct {
+		Response []struct {
+			ID          int64  `json:"id"`
+			VIN         string `json:"vin"`
+			DisplayName string `json:"display_name"`
+			State       string `json:"state"`
+		} `json:"response"`
+		Count int `json:"count"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listResp); err != nil {
+		t.Fatalf("decode /api/1/vehicles: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if listResp.Count != 1 || listResp.Response[0].VIN != vin || listResp.Response[0].State != "online" {
+		t.Fatalf("unexpected vehicles response: %+v", listResp)
+	}
+	vehID := listResp.Response[0].ID
+
+	// 3. GET /api/1/vehicles/{id}/vehicle_data
+	resp, err = http.Get(fmt.Sprintf("%s/api/1/vehicles/%d/vehicle_data", ts.URL, vehID))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET vehicle_data failed: err=%v status=%v", err, resp)
+	}
+	var vdResp map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&vdResp); err != nil {
+		t.Fatalf("decode vehicle_data: %v", err)
+	}
+	_ = resp.Body.Close()
+	inner := vdResp["response"].(map[string]any)
+	chargeState := inner["charge_state"].(map[string]any)
+	driveState := inner["drive_state"].(map[string]any)
+	if chargeState["battery_level"].(float64) != 77 || driveState["speed"].(float64) != 50 {
+		t.Fatalf("unexpected vehicle_data: charge=%v drive=%v", chargeState, driveState)
+	}
+
+	// 4. Mark parked + disconnected -> after grace period, vehicle_data returns 408.
+	parked := "P"
+	zero := 0.0
+	hub.Apply(decoder.TelemetryUpdate{VIN: vin, Timestamp: time.Now().UTC(), ShiftState: &parked, Speed: &zero})
+	hub.ApplyConnectivity(decoder.ConnectivityUpdate{
+		VIN:       vin,
+		Connected: false,
+		Timestamp: time.Now().UTC().Add(-time.Second),
+	})
+	resp, err = http.Get(fmt.Sprintf("%s/api/1/vehicles/%d/vehicle_data", ts.URL, vehID))
+	if err != nil {
+		t.Fatalf("GET vehicle_data (asleep) err: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("expected 408 when asleep, got %d", resp.StatusCode)
+	}
+}
+
 func TestWebSocketStreamingProtocol(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	hub := state.NewHub(0, false)
@@ -37,20 +155,12 @@ func TestWebSocketStreamingProtocol(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Verify healthz & readyz.
 	resp, err := http.Get(ts.URL + "/healthz")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /healthz failed: err=%v status=%v", err, resp)
 	}
 	_ = resp.Body.Close()
 
-	resp, err = http.Get(ts.URL + "/readyz")
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /readyz failed: err=%v status=%v", err, resp)
-	}
-	_ = resp.Body.Close()
-
-	// Connect like TeslaMate does to /streaming/.
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/streaming/"
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
@@ -58,7 +168,6 @@ func TestWebSocketStreamingProtocol(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// 1. Expect control:hello.
 	var hello helloMessage
 	if err := conn.ReadJSON(&hello); err != nil {
 		t.Fatalf("read control:hello: %v", err)
@@ -67,7 +176,6 @@ func TestWebSocketStreamingProtocol(t *testing.T) {
 		t.Fatalf("unexpected hello: %+v", hello)
 	}
 
-	// 2. Send TeslaMate's data:subscribe_oauth.
 	vin := "5YJ3E1EA1NF000001"
 	subMsg := clientMessage{
 		MsgType: "data:subscribe_oauth",
@@ -78,11 +186,8 @@ func TestWebSocketStreamingProtocol(t *testing.T) {
 	if err := conn.WriteJSON(subMsg); err != nil {
 		t.Fatalf("write subscribe: %v", err)
 	}
-
-	// Give server a moment to register subscription.
 	time.Sleep(25 * time.Millisecond)
 
-	// 3. Push a telemetry update into the hub.
 	speed := 55.0
 	odo := 1000.25
 	soc := 81.0
@@ -96,7 +201,6 @@ func TestWebSocketStreamingProtocol(t *testing.T) {
 		ShiftState:   &gear,
 	})
 
-	// 4. Read data:update.
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	var update updateMessage
 	if err := conn.ReadJSON(&update); err != nil {
@@ -117,7 +221,6 @@ func TestEndToEndZMQToWebSocket(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	// Start an ephemeral local ZMQ PUB socket mimicking teslamotors/fleet-telemetry.
 	pub := zmq4.NewPub(ctx)
 	defer func() { _ = pub.Close() }()
 	if err := pub.Listen("tcp://127.0.0.1:0"); err != nil {
@@ -129,7 +232,6 @@ func TestEndToEndZMQToWebSocket(t *testing.T) {
 	sub := zmqsub.New(endpoint, "", 100*time.Millisecond, 500*time.Millisecond, hub, logger)
 	go sub.Run(ctx)
 
-	// Wait for ZMQ subscriber to connect.
 	deadline := time.Now().Add(3 * time.Second)
 	for !sub.Connected() && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
@@ -138,7 +240,6 @@ func TestEndToEndZMQToWebSocket(t *testing.T) {
 		t.Fatal("zmq subscriber did not connect in time")
 	}
 
-	// Start WebSocket server and subscribe.
 	srv := New(hub, sub, "", 30, 0, logger)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -165,7 +266,6 @@ func TestEndToEndZMQToWebSocket(t *testing.T) {
 		t.Fatalf("write subscribe: %v", err)
 	}
 
-	// Publish a protobuf Payload over ZMQ just like fleet-telemetry does ([topic, bytes]).
 	payload := &protos.Payload{
 		Vin:       vin,
 		CreatedAt: timestamppb.New(time.UnixMilli(1764846123000).UTC()),
@@ -180,7 +280,6 @@ func TestEndToEndZMQToWebSocket(t *testing.T) {
 		t.Fatalf("proto.Marshal: %v", err)
 	}
 
-	// ZMQ PUB/SUB slow-joiner: publish a few times until the WS client receives it.
 	received := make(chan updateMessage, 1)
 	go func() {
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))

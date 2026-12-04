@@ -2,8 +2,10 @@ package wsserver
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -19,8 +21,11 @@ type ReadinessProvider interface {
 	Endpoint() string
 }
 
-// Server serves TeslaMate's legacy WebSocket streaming protocol on /streaming/
-// along with /healthz, /readyz, and /status HTTP endpoints.
+// Server serves:
+//   - TeslaMate's legacy WebSocket streaming protocol (/streaming/)
+//   - Local Tesla Fleet/Owner REST API (/api/1/vehicles, /api/1/vehicles/{id}, /api/1/vehicles/{id}/vehicle_data)
+//   - Local OAuth token endpoint (/oauth2/v3/token, /token)
+//   - Kubernetes probes & diagnostics (/healthz, /readyz, /status)
 type Server struct {
 	hub               *state.Hub
 	readiness         ReadinessProvider
@@ -61,13 +66,340 @@ func New(
 // Handler returns the HTTP mux for all bridge endpoints.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	// Legacy streaming WebSocket
 	mux.HandleFunc("/streaming/", s.handleStreaming)
 	mux.HandleFunc("/streaming", s.handleStreaming)
+
+	// Local OAuth token endpoints (TESLA_AUTH_HOST + TESLA_AUTH_PATH=/oauth2/v3)
+	mux.HandleFunc("/oauth2/v3/token", s.handleOAuthToken)
+	mux.HandleFunc("/oauth/token", s.handleOAuthToken)
+	mux.HandleFunc("/token", s.handleLocalTokenHelper)
+
+	// Local Tesla REST API endpoints (TESLA_API_HOST)
+	mux.HandleFunc("/api/1/vehicles", s.handleVehicles)
+	mux.HandleFunc("/api/1/vehicles/", s.handleVehicleSubpath)
+
+	// Health & diagnostics
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.HandleFunc("/status", s.handleStatus)
 	return mux
 }
+
+// --- Local OAuth / JWT Token Endpoints ---
+
+func buildLocalJWT(ttl time.Duration) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	now := time.Now().UTC()
+	// "iss" MUST be a full URL with host (e.g. https://auth.tesla.com/...) because
+	// TeslaMate's TeslaApi.Auth.region/1 parses URI.parse(iss).host and splits on ".".
+	claims, _ := json.Marshal(map[string]any{
+		"sub":     "teslamate-local-bridge",
+		"iss":     "https://auth.tesla.com/oauth2/v3/nts",
+		"ou_code": "NA",
+		"scp":     []string{"openid", "offline_access", "vehicle_device_data", "vehicle_location"},
+		"iat":     now.Unix(),
+		"exp":     now.Add(ttl).Unix(),
+	})
+	payload := base64.RawURLEncoding.EncodeToString(claims)
+	return header + "." + payload + ".local-bridge-signature"
+}
+
+func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	jwt := buildLocalJWT(8 * time.Hour)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"access_token":  jwt,
+		"id_token":      jwt,
+		"refresh_token": "NA_local-telemetry-bridge-refresh-token",
+		"expires_in":    28800,
+		"token_type":    "Bearer",
+	})
+}
+
+func (s *Server) handleLocalTokenHelper(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"access_token":  buildLocalJWT(365 * 24 * time.Hour),
+		"refresh_token": "NA_local-telemetry-bridge-refresh-token",
+		"note":          "Paste these into http://teslamate.home Sign In when using TESLA_API_HOST + TESLA_AUTH_HOST.",
+	})
+}
+
+// --- Local Tesla REST API Endpoints (/api/1/vehicles...) ---
+
+func (s *Server) handleVehicles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	now := time.Now().UTC()
+	grace := s.hub.SleepGracePeriod()
+	snaps := s.hub.ListVehicles()
+
+	list := make([]map[string]any, 0, len(snaps))
+	for _, snap := range snaps {
+		list = append(list, buildVehicleSummary(snap, now, grace))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"response": list,
+		"count":    len(list),
+	})
+}
+
+func (s *Server) handleVehicleSubpath(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/1/vehicles/")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) == 0 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	idOrVIN := parts[0]
+	snap, ok := s.hub.GetVehicle(idOrVIN)
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"response": nil,
+			"error":    "not_found",
+		})
+		return
+	}
+
+	now := time.Now().UTC()
+	grace := s.hub.SleepGracePeriod()
+
+	// GET /api/1/vehicles/{id}
+	if len(parts) == 1 {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"response": buildVehicleSummary(snap, now, grace),
+		})
+		return
+	}
+
+	// GET /api/1/vehicles/{id}/vehicle_data
+	if len(parts) == 2 && parts[1] == "vehicle_data" {
+		if snap.EffectiveState(now, grace) != "online" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"response": nil,
+				"error":    "vehicle unavailable: {:error, :vehicle_unavailable}",
+			})
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"response": buildVehicleData(snap, now, grace),
+		})
+		return
+	}
+
+	http.NotFound(w, r)
+}
+
+func buildVehicleSummary(snap state.VehicleSnapshot, now time.Time, grace time.Duration) map[string]any {
+	return map[string]any{
+		"id":           snap.ID,
+		"vehicle_id":   snap.ID,
+		"vin":          snap.VIN,
+		"display_name": snap.DisplayName(),
+		"state":        snap.EffectiveState(now, grace),
+		"in_service":   false,
+		"api_version":  80,
+	}
+}
+
+func buildVehicleData(snap state.VehicleSnapshot, now time.Time, grace time.Duration) map[string]any {
+	ts := snap.UpdatedAt
+	if ts.IsZero() {
+		ts = now
+	}
+
+	chargingState := "Disconnected"
+	if snap.ChargingState != nil && *snap.ChargingState != "" {
+		chargingState = *snap.ChargingState
+	}
+
+	fastChargerType := "<invalid>"
+	if snap.FastChargerType != nil && *snap.FastChargerType != "" {
+		fastChargerType = *snap.FastChargerType
+	}
+
+	chargePortLatch := "SNA"
+	if snap.ChargePortLatch != nil && *snap.ChargePortLatch != "" {
+		chargePortLatch = *snap.ChargePortLatch
+	}
+
+	var powerInt *int
+	if kw, ok := snap.PowerKW(); ok {
+		v := int(math.Round(kw))
+		powerInt = &v
+	}
+
+	var shiftState any
+	if snap.ShiftState != nil && *snap.ShiftState != "" {
+		shiftState = *snap.ShiftState
+	}
+
+	var df, dr, pf, pr, ft, rt int
+	if snap.Doors != nil {
+		df = boolToInt(snap.Doors.DriverFront)
+		dr = boolToInt(snap.Doors.DriverRear)
+		pf = boolToInt(snap.Doors.PassengerFront)
+		pr = boolToInt(snap.Doors.PassengerRear)
+		ft = boolToInt(snap.Doors.TrunkFront)
+		rt = boolToInt(snap.Doors.TrunkRear)
+	}
+
+	swVersion := ""
+	swStatus := ""
+	if snap.SoftwareUpdateVersion != nil && *snap.SoftwareUpdateVersion != "" {
+		swVersion = *snap.SoftwareUpdateVersion
+		swStatus = "available"
+	}
+
+	carVersion := ""
+	if snap.CarVersion != nil {
+		carVersion = *snap.CarVersion
+	}
+
+	chargeState := map[string]any{
+		"battery_heater_on":             derefBool(snap.BatteryHeaterOn),
+		"battery_level":                 roundFloatPtr(snap.EffectiveBatteryLevel()),
+		"battery_range":                 snap.EffectiveRange(),
+		"charge_current_request":        roundFloatPtr(snap.ChargeCurrentRequest),
+		"charge_current_request_max":    roundFloatPtr(snap.ChargeCurrentRequestMax),
+		"charge_energy_added":           snap.ChargeEnergyAddedKWh(),
+		"charge_limit_soc":              roundFloatPtr(snap.ChargeLimitSoc),
+		"charge_port_door_open":         derefBool(snap.ChargePortDoorOpen),
+		"charge_port_latch":             chargePortLatch,
+		"charger_actual_current":        roundFloatPtr(snap.ChargeAmps),
+		"charger_phases":                snap.ChargerPhases,
+		"charger_power":                 snap.ChargerPowerKW(),
+		"charger_voltage":               roundFloatPtr(snap.ChargerVoltage),
+		"charging_state":                chargingState,
+		"est_battery_range":             snap.EstRange,
+		"fast_charger_brand":            nil,
+		"fast_charger_present":          derefBool(snap.FastChargerPresent),
+		"fast_charger_type":             fastChargerType,
+		"ideal_battery_range":           snap.IdealRange,
+		"scheduled_charging_start_time": nil,
+		"time_to_full_charge":           snap.TimeToFullCharge,
+		"usable_battery_level":          roundFloatPtr(snap.EffectiveBatteryLevel()),
+	}
+
+	climateState := map[string]any{
+		"driver_temp_setting":    snap.DriverTempSetting,
+		"inside_temp":            snap.InsideTemp,
+		"is_climate_on":          derefBool(snap.IsClimateOn),
+		"is_preconditioning":     derefBool(snap.PreconditioningEnabled),
+		"outside_temp":           snap.OutsideTemp,
+		"passenger_temp_setting": snap.PassengerTempSetting,
+	}
+
+	driveState := map[string]any{
+		"heading":     roundFloatPtr(snap.Heading),
+		"latitude":    snap.Latitude,
+		"longitude":   snap.Longitude,
+		"power":       powerInt,
+		"shift_state": shiftState,
+		"speed":       roundFloatPtr(snap.Speed),
+		"timestamp":   ts.UnixMilli(),
+	}
+
+	guiSettings := map[string]any{
+		"gui_distance_units":    "km/hr",
+		"gui_temperature_units": "C",
+	}
+
+	vehicleConfig := map[string]any{
+		"car_type":       snap.CarType,
+		"exterior_color": snap.ExteriorColor,
+		"trim_badging":   snap.TrimBadging,
+		"wheel_type":     snap.WheelType,
+	}
+
+	vehicleState := map[string]any{
+		"api_version":          80,
+		"car_version":          carVersion,
+		"center_display_state": 0,
+		"df":                   df,
+		"dr":                   dr,
+		"fd_window":            boolPtrToInt(snap.FdWindowOpen),
+		"fp_window":            boolPtrToInt(snap.FpWindowOpen),
+		"ft":                   ft,
+		"is_user_present":      false,
+		"locked":               derefBool(snap.Locked),
+		"odometer":             snap.Odometer,
+		"pf":                   pf,
+		"pr":                   pr,
+		"rd_window":            boolPtrToInt(snap.RdWindowOpen),
+		"rp_window":            boolPtrToInt(snap.RpWindowOpen),
+		"rt":                   rt,
+		"sentry_mode":          derefBool(snap.SentryMode),
+		"software_update": map[string]any{
+			"status":  swStatus,
+			"version": swVersion,
+		},
+		"tpms_pressure_fl": snap.TpmsPressureFl,
+		"tpms_pressure_fr": snap.TpmsPressureFr,
+		"tpms_pressure_rl": snap.TpmsPressureRl,
+		"tpms_pressure_rr": snap.TpmsPressureRr,
+		"vehicle_name":     snap.DisplayName(),
+	}
+
+	resp := buildVehicleSummary(snap, now, grace)
+	resp["charge_state"] = chargeState
+	resp["climate_state"] = climateState
+	resp["drive_state"] = driveState
+	resp["gui_settings"] = guiSettings
+	resp["vehicle_config"] = vehicleConfig
+	resp["vehicle_state"] = vehicleState
+	return resp
+}
+
+func roundFloatPtr(p *float64) *int {
+	if p == nil {
+		return nil
+	}
+	v := int(math.Round(*p))
+	return &v
+}
+
+func derefBool(p *bool) bool {
+	if p == nil {
+		return false
+	}
+	return *p
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func boolPtrToInt(p *bool) int {
+	if p != nil && *p {
+		return 1
+	}
+	return 0
+}
+
+// --- Legacy Streaming WebSocket (/streaming/) ---
 
 type clientMessage struct {
 	MsgType string `json:"msg_type"`
@@ -125,7 +457,6 @@ func (s *Server) handleStreaming(w http.ResponseWriter, r *http.Request) {
 		return conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second))
 	}
 
-	// Track active per-tag subscriptions on this WebSocket connection.
 	var subsMu sync.Mutex
 	subs := make(map[string]*activeSub)
 	cleanupAll := func() {
@@ -143,7 +474,6 @@ func (s *Server) handleStreaming(w http.ResponseWriter, r *http.Request) {
 		s.logger.Info("websocket client disconnected", "remote", r.RemoteAddr)
 	}()
 
-	// Greet the client with Tesla's control:hello frame.
 	if err := writeJSON(helloMessage{
 		MsgType:           "control:hello",
 		ConnectionTimeout: s.connectionTimeout,
@@ -152,7 +482,6 @@ func (s *Server) handleStreaming(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Send periodic WebSocket pings to detect broken TCP connections.
 	if s.heartbeatInterval > 0 {
 		go func() {
 			ticker := time.NewTicker(s.heartbeatInterval)
@@ -242,7 +571,6 @@ func (s *Server) handleStreaming(w http.ResponseWriter, r *http.Request) {
 				"columns", len(columns),
 			)
 
-			// Emit cached snapshot immediately if available.
 			if initial != nil {
 				if err := writeJSON(updateMessage{
 					MsgType: "data:update",
@@ -305,6 +633,8 @@ func parseColumns(raw string) []string {
 	}
 	return cols
 }
+
+// --- Health & Diagnostics ---
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")

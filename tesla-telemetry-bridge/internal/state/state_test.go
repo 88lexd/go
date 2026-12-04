@@ -1,6 +1,7 @@
 package state
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -33,7 +34,7 @@ func TestHubMergeAndFormatCSV(t *testing.T) {
 	})
 	<-ch
 
-	// Batch 2: odometer + battery + pack voltage/current (should preserve batch 1 fields)
+	// Batch 2: odometer + battery + pack voltage/current (negative PackCurrent = discharging = +19 kW)
 	ts2 := time.UnixMilli(1764846001000).UTC()
 	hub.Apply(decoder.TelemetryUpdate{
 		VIN:          vin,
@@ -43,7 +44,7 @@ func TestHubMergeAndFormatCSV(t *testing.T) {
 		RatedRange:   floatPtr(245.5),
 		EstRange:     floatPtr(230.1),
 		PackVoltage:  floatPtr(380.0),
-		PackCurrent:  floatPtr(50.0), // 19.0 kW
+		PackCurrent:  floatPtr(-50.0), // Tesla BMS discharging -> +19.0 kW in TeslaMate
 	})
 
 	snap := <-ch
@@ -69,7 +70,68 @@ func TestPowerInvertOption(t *testing.T) {
 
 	snap := <-ch
 	kw, ok := snap.PowerKW()
-	if !ok || kw != -10.0 {
-		t.Fatalf("PowerKW() = (%v, %v), want (-10, true)", kw, ok)
+	if !ok || kw != 10.0 {
+		t.Fatalf("PowerKW() = (%v, %v), want (10, true)", kw, ok)
+	}
+}
+
+func TestPersistenceAndSleepGrace(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	vin := "LRW3E7FA9PC123456"
+	now := time.Now().UTC()
+
+	h1 := NewHubWithOptions(Options{
+		StateFile:        statePath,
+		SleepGracePeriod: 60 * time.Second,
+	})
+	h1.Apply(decoder.TelemetryUpdate{
+		VIN:          vin,
+		Timestamp:    now,
+		BatteryLevel: floatPtr(80),
+		ShiftState:   strPtr("P"),
+		VehicleName:  strPtr("My Model 3"),
+	})
+
+	snap, ok := h1.GetVehicle(vin)
+	if !ok {
+		t.Fatal("vehicle missing after Apply")
+	}
+	if st := snap.EffectiveState(now, 60*time.Second); st != "online" {
+		t.Fatalf("expected online, got %s", st)
+	}
+
+	// Disconnect event -> stays online within grace period, flips asleep after grace period.
+	h1.ApplyConnectivity(decoder.ConnectivityUpdate{
+		VIN:       vin,
+		Connected: false,
+		Timestamp: now,
+	})
+	snap, _ = h1.GetVehicle(vin)
+	if st := snap.EffectiveState(now.Add(30*time.Second), 60*time.Second); st != "online" {
+		t.Fatalf("expected online within grace period, got %s", st)
+	}
+	if st := snap.EffectiveState(now.Add(65*time.Second), 60*time.Second); st != "asleep" {
+		t.Fatalf("expected asleep after grace period, got %s", st)
+	}
+
+	if err := h1.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reload into a fresh Hub and verify deterministic ID + fields persisted.
+	h2 := NewHubWithOptions(Options{
+		StateFile:        statePath,
+		SleepGracePeriod: 60 * time.Second,
+	})
+	defer func() { _ = h2.Close() }()
+	restored, ok := h2.GetVehicle(vin)
+	if !ok {
+		t.Fatal("restored vehicle missing")
+	}
+	if restored.ID != snap.ID {
+		t.Fatalf("ID mismatch: got %d want %d", restored.ID, snap.ID)
+	}
+	if restored.DisplayName() != "My Model 3" {
+		t.Fatalf("DisplayName = %q, want My Model 3", restored.DisplayName())
 	}
 }

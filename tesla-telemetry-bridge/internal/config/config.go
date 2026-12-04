@@ -11,17 +11,20 @@ import (
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
-	ZMQEndpoint          string
-	ZMQTopic             string
-	ZMQReconnectMin      time.Duration
-	ZMQReconnectMax      time.Duration
-	ListenAddr           string
-	AuthToken            string
-	WSConnectionTimeout  int
-	WSHeartbeatInterval  time.Duration
-	MinEmitInterval      time.Duration
-	InvertPackCurrent    bool
-	LogLevel             slog.Level
+	ZMQEndpoint         string
+	ZMQTopic            string
+	ZMQReconnectMin     time.Duration
+	ZMQReconnectMax     time.Duration
+	ListenAddr          string
+	AuthToken           string
+	WSConnectionTimeout int
+	WSHeartbeatInterval time.Duration
+	MinEmitInterval     time.Duration
+	InvertPackCurrent   bool
+	StateFile           string
+	SleepGracePeriod    time.Duration
+	SeedVINs            []string
+	LogLevel            slog.Level
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -37,6 +40,8 @@ func Load() (Config, error) {
 		WSHeartbeatInterval: 15 * time.Second,
 		MinEmitInterval:     0,
 		InvertPackCurrent:   false,
+		StateFile:           os.Getenv("STATE_FILE"),
+		SleepGracePeriod:    90 * time.Second,
 		LogLevel:            slog.LevelInfo,
 	}
 
@@ -69,6 +74,18 @@ func Load() (Config, error) {
 	if v := os.Getenv("INVERT_PACK_CURRENT"); v != "" {
 		if cfg.InvertPackCurrent, err = strconv.ParseBool(v); err != nil {
 			return cfg, fmt.Errorf("invalid INVERT_PACK_CURRENT %q: %w", v, err)
+		}
+	}
+	if v := os.Getenv("SLEEP_GRACE_PERIOD"); v != "" {
+		if cfg.SleepGracePeriod, err = time.ParseDuration(v); err != nil {
+			return cfg, fmt.Errorf("invalid SLEEP_GRACE_PERIOD %q: %w", v, err)
+		}
+	}
+	if v := os.Getenv("SEED_VINS"); v != "" {
+		for _, part := range strings.Split(v, ",") {
+			if vin := strings.ToUpper(strings.TrimSpace(part)); vin != "" {
+				cfg.SeedVINs = append(cfg.SeedVINs, vin)
+			}
 		}
 	}
 	if v := os.Getenv("LOG_LEVEL"); v != "" {

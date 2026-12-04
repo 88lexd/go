@@ -30,7 +30,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	hub := state.NewHub(cfg.MinEmitInterval, cfg.InvertPackCurrent)
+	hub := state.NewHubWithOptions(state.Options{
+		MinEmitInterval:   cfg.MinEmitInterval,
+		InvertPackCurrent: cfg.InvertPackCurrent,
+		StateFile:         cfg.StateFile,
+		SleepGracePeriod:  cfg.SleepGracePeriod,
+		SeedVINs:          cfg.SeedVINs,
+		Logger:            logger,
+	})
+
 	sub := zmqsub.New(
 		cfg.ZMQEndpoint,
 		cfg.ZMQTopic,
@@ -62,6 +70,8 @@ func main() {
 			"listen_addr", cfg.ListenAddr,
 			"zmq_endpoint", cfg.ZMQEndpoint,
 			"zmq_topic", cfg.ZMQTopic,
+			"state_file", cfg.StateFile,
+			"sleep_grace", cfg.SleepGracePeriod.String(),
 			"auth_enabled", cfg.AuthToken != "",
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -72,6 +82,10 @@ func main() {
 
 	<-ctx.Done()
 	logger.Info("shutting down tesla-telemetry-bridge")
+
+	if err := hub.Close(); err != nil {
+		logger.Warn("failed to flush state file on shutdown", "error", err)
+	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

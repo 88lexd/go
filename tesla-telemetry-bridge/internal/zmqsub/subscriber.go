@@ -13,7 +13,7 @@ import (
 )
 
 // Subscriber maintains a persistent ZeroMQ SUB connection to fleet-telemetry
-// and feeds decoded updates into the state Hub.
+// and feeds decoded vehicle telemetry & connectivity updates into the state Hub.
 type Subscriber struct {
 	endpoint     string
 	topic        string
@@ -129,6 +129,22 @@ func (s *Subscriber) handleMessage(msg zmq4.Msg) {
 	default:
 		topic = string(msg.Frames[0])
 		payloadBytes = msg.Frames[1]
+	}
+
+	if decoder.IsConnectivityTopic(topic) {
+		connUpdate, err := decoder.DecodeConnectivity(payloadBytes)
+		if err != nil {
+			s.hub.RecordDecodeError()
+			s.logger.Warn("failed to decode connectivity payload", "topic", topic, "error", err)
+			return
+		}
+		s.logger.Info("received vehicle connectivity event",
+			"topic", topic,
+			"vin", connUpdate.VIN,
+			"connected", connUpdate.Connected,
+		)
+		s.hub.ApplyConnectivity(connUpdate)
+		return
 	}
 
 	if !decoder.IsVehicleTopic(topic) {
