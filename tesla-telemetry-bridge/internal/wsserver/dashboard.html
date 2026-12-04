@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Tesla Telemetry Bridge</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-alt: #f0f2f6;
+      --border: #d8dee6;
+      --text: #141923;
+      --muted: #5a6577;
+      --accent: #2563eb;
+      --ok-bg: #dcfce7;
+      --ok-text: #166534;
+      --warn-bg: #fef3c7;
+      --warn-text: #92400e;
+      --err-bg: #fee2e2;
+      --err-text: #991b1b;
+      --sleep-bg: #e2e8f0;
+      --sleep-text: #334155;
+      --bar-bg: #e2e8f0;
+      --bar-fill: #16a34a;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --surface-alt: #1f2630;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --ok-bg: #123320;
+        --ok-text: #6ee7b7;
+        --warn-bg: #3b2a0c;
+        --warn-text: #fcd34d;
+        --err-bg: #3f1519;
+        --err-text: #fca5a5;
+        --sleep-bg: #26303d;
+        --sleep-text: #cbd5e1;
+        --bar-bg: #26303d;
+        --bar-fill: #22c55e;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      font-variant-numeric: tabular-nums;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .header-inner, main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 14px 20px;
+    }
+    .header-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .controls label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      user-select: none;
+    }
+    button {
+      font: inherit;
+      font-size: 0.85rem;
+      padding: 6px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .pill::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .pill-ok { background: var(--ok-bg); color: var(--ok-text); }
+    .pill-err { background: var(--err-bg); color: var(--err-text); }
+    .pill-warn { background: var(--warn-bg); color: var(--warn-text); }
+    .pill-sleep { background: var(--sleep-bg); color: var(--sleep-text); }
+    .banner {
+      padding: 10px 14px;
+      border-radius: 8px;
+      margin-bottom: 16px;
+      font-size: 0.9rem;
+      background: var(--err-bg);
+      color: var(--err-text);
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .stat-label {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .stat-value {
+      font-size: 1.25rem;
+      font-weight: 700;
+      word-break: break-all;
+    }
+    .stat-value.mono {
+      font-family: var(--mono);
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
+    .vehicle-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 20px;
+    }
+    .vehicle-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    .vehicle-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .vehicle-title h2 {
+      margin: 0;
+      font-size: 1.2rem;
+    }
+    .meta {
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .battery-wrap {
+      margin-bottom: 16px;
+      padding: 12px 14px;
+      background: var(--surface-alt);
+      border-radius: 9px;
+    }
+    .battery-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .battery-pct {
+      font-size: 1.45rem;
+      font-weight: 700;
+    }
+    .battery-bar {
+      position: relative;
+      height: 12px;
+      border-radius: 999px;
+      background: var(--bar-bg);
+      overflow: hidden;
+    }
+    .battery-fill {
+      height: 100%;
+      background: var(--bar-fill);
+      border-radius: 999px;
+      transition: width 0.3s ease;
+    }
+    .battery-limit {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--text);
+      opacity: 0.7;
+    }
+    .sections {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+    }
+    .section {
+      background: var(--surface-alt);
+      border-radius: 9px;
+      padding: 12px 14px;
+    }
+    .section h3 {
+      margin: 0 0 10px 0;
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    dl {
+      margin: 0;
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 6px 12px;
+      font-size: 0.88rem;
+    }
+    dt { color: var(--muted); }
+    dd {
+      margin: 0;
+      text-align: right;
+      font-weight: 500;
+      word-break: break-word;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    details {
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      background: var(--surface-alt);
+    }
+    summary {
+      cursor: pointer;
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    pre {
+      margin: 10px 0 0 0;
+      padding: 10px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      line-height: 1.4;
+      max-height: 360px;
+    }
+    .empty {
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      padding: 28px;
+      text-align: center;
+      color: var(--muted);
+      margin-bottom: 20px;
+    }
+    footer {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 16px;
+      margin-top: 8px;
+      font-size: 0.83rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <h1>Tesla Telemetry Bridge</h1>
+        <span id="zmq-pill" class="pill pill-warn">Loading...</span>
+        <span id="uptime-text" class="meta"></span>
+      </div>
+      <div class="controls">
+        <span id="last-refresh"></span>
+        <label>
+          <input id="auto-refresh" type="checkbox" checked>
+          Auto-refresh (5s)
+        </label>
+        <button id="refresh-btn" type="button">Refresh</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div id="error-banner" class="banner" role="alert" hidden></div>
+
+    <section class="stats-grid" aria-label="Bridge metrics">
+      <div class="stat-card">
+        <div class="stat-label">ZMQ Endpoint</div>
+        <div id="stat-endpoint" class="stat-value mono">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Messages Received</div>
+        <div id="stat-received" class="stat-value">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">WS Updates Sent</div>
+        <div id="stat-published" class="stat-value">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Decode Errors</div>
+        <div id="stat-errors" class="stat-value">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">WS Subscribers</div>
+        <div id="stat-subs" class="stat-value">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Tracked Vehicles</div>
+        <div id="stat-vehicles" class="stat-value">0</div>
+      </div>
+    </section>
+
+    <section id="vehicles-container" aria-live="polite"></section>
+
+    <footer>
+      <span>Read-only endpoints exposed on this gateway:</span>
+      <nav class="links" aria-label="API endpoints">
+        <a href="/status">/status</a>
+        <a href="/debug/state">/debug/state</a>
+        <a href="/metrics">/metrics</a>
+        <a href="/readyz">/readyz</a>
+        <a href="/healthz">/healthz</a>
+        <a href="/api/1/products">/api/1/products</a>
+      </nav>
+    </footer>
+  </main>
+
+  <script>
+    const MI_TO_KM = 1.609344;
+    const BAR_TO_PSI = 14.50377;
+    const autoCheckbox = document.getElementById("auto-refresh");
+    const refreshBtn = document.getElementById("refresh-btn");
+    const errorBanner = document.getElementById("error-banner");
+    const vehiclesContainer = document.getElementById("vehicles-container");
+    const openJsonVins = new Set();
+
+    function el(tag, attrs = {}, ...children) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "className") node.className = v;
+        else if (k === "textContent") node.textContent = v;
+        else node.setAttribute(k, v);
+      }
+      for (const child of children) {
+        if (child == null) continue;
+        node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+      }
+      return node;
+    }
+
+    function fmtUptime(sec) {
+      if (sec == null || Number.isNaN(sec)) return "";
+      const s = Math.floor(sec);
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const rem = s % 60;
+      const parts = [];
+      if (d > 0) parts.push(`${d}d`);
+      if (h > 0 || d > 0) parts.push(`${h}h`);
+      parts.push(`${m}m`, `${rem}s`);
+      return `Uptime ${parts.join(" ")}`;
+    }
+
+    function fmtTime(iso) {
+      if (!iso || iso.startsWith("0001-01-01")) return "Never";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "Never";
+      const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
+      let rel = "just now";
+      if (diffSec >= 5 && diffSec < 60) rel = `${diffSec}s ago`;
+      else if (diffSec >= 60 && diffSec < 3600) rel = `${Math.floor(diffSec / 60)}m ago`;
+      else if (diffSec >= 3600 && diffSec < 86400) rel = `${Math.floor(diffSec / 3600)}h ago`;
+      else if (diffSec >= 86400) rel = `${Math.floor(diffSec / 86400)}d ago`;
+      return `${rel} (${d.toLocaleString()})`;
+    }
+
+    function fmtNum(v, decimals = 1, unit = "") {
+      if (v == null) return "—";
+      return `${Number(v).toFixed(decimals)}${unit ? " " + unit : ""}`;
+    }
+
+    function fmtDistance(miles, decimals = 1) {
+      if (miles == null) return "—";
+      const km = miles * MI_TO_KM;
+      return `${km.toFixed(decimals)} km (${Number(miles).toFixed(decimals)} mi)`;
+    }
+
+    function fmtSpeed(mph) {
+      if (mph == null) return "—";
+      const kmh = mph * MI_TO_KM;
+      return `${Math.round(kmh)} km/h (${Math.round(mph)} mph)`;
+    }
+
+    function fmtBool(v, yes = "Yes", no = "No") {
+      if (v == null) return "—";
+      return v ? yes : no;
+    }
+
+    function fmtPressure(bar) {
+      if (bar == null) return "—";
+      return `${Number(bar).toFixed(2)} bar (${(bar * BAR_TO_PSI).toFixed(1)} psi)`;
+    }
+
+    function fmtDoors(doors) {
+      if (!doors) return "—";
+      const open = [];
+      if (doors.driver_front) open.push("FL");
+      if (doors.passenger_front) open.push("FR");
+      if (doors.driver_rear) open.push("RL");
+      if (doors.passenger_rear) open.push("RR");
+      if (doors.trunk_front) open.push("Frunk");
+      if (doors.trunk_rear) open.push("Trunk");
+      return open.length ? `Open: ${open.join(", ")}` : "All closed";
+    }
+
+    function fmtWindows(s) {
+      if (s.fd_window_open == null && s.fp_window_open == null && s.rd_window_open == null && s.rp_window_open == null) {
+        return "—";
+      }
+      const open = [];
+      if (s.fd_window_open) open.push("FL");
+      if (s.fp_window_open) open.push("FR");
+      if (s.rd_window_open) open.push("RL");
+      if (s.rp_window_open) open.push("RR");
+      return open.length ? `Open: ${open.join(", ")}` : "All closed";
+    }
+
+    function makeSection(title, rows) {
+      const dl = el("dl");
+      for (const [label, value] of rows) {
+        dl.appendChild(el("dt", { textContent: label }));
+        if (value instanceof Node) {
+          const dd = el("dd");
+          dd.appendChild(value);
+          dl.appendChild(dd);
+        } else {
+          dl.appendChild(el("dd", { textContent: value == null || value === "" ? "—" : String(value) }));
+        }
+      }
+      return el("div", { className: "section" }, el("h3", { textContent: title }), dl);
+    }
+
+    function renderVehicle(v) {
+      const s = v.snapshot || {};
+      const isOnline = v.state === "online";
+      const statePill = el("span", {
+        className: `pill ${isOnline ? "pill-ok" : "pill-sleep"}`,
+        textContent: isOnline ? "Online" : "Asleep",
+      });
+
+      const header = el(
+        "div",
+        { className: "vehicle-header" },
+        el(
+          "div",
+          { className: "vehicle-title" },
+          el("h2", { textContent: v.display_name || v.vin }),
+          statePill,
+          el("span", { className: "meta", textContent: `VIN: ${v.vin} · ID: ${v.id}` })
+        ),
+        el("div", { className: "meta", textContent: `Last telemetry: ${fmtTime(s.updated_at)}` })
+      );
+
+      // Battery bar
+      const pct = s.battery_level != null ? s.battery_level : s.soc;
+      const clampedPct = pct != null ? Math.max(0, Math.min(100, pct)) : 0;
+      const limitPct = s.charge_limit_soc != null ? Math.max(0, Math.min(100, s.charge_limit_soc)) : null;
+
+      const bar = el("div", { className: "battery-bar" });
+      const fill = el("div", { className: "battery-fill" });
+      fill.style.width = `${clampedPct}%`;
+      bar.appendChild(fill);
+      if (limitPct != null) {
+        const marker = el("div", { className: "battery-limit", title: `Charge limit: ${limitPct}%` });
+        marker.style.left = `${limitPct}%`;
+        bar.appendChild(marker);
+      }
+
+      const rangeSummary = s.rated_range != null
+        ? `Rated ${fmtDistance(s.rated_range, 0)}`
+        : (s.ideal_range != null ? `Ideal ${fmtDistance(s.ideal_range, 0)}` : "Range —");
+      const limitSummary = limitPct != null ? ` · Limit ${Math.round(limitPct)}%` : "";
+
+      const batteryWrap = el(
+        "div",
+        { className: "battery-wrap" },
+        el(
+          "div",
+          { className: "battery-row" },
+          el("span", { className: "battery-pct", textContent: pct != null ? `${Math.round(pct)}%` : "—%" }),
+          el("span", { className: "meta", textContent: `${rangeSummary}${limitSummary}` })
+        ),
+        bar
+      );
+
+      // Location value (clickable Maps link when coordinates exist)
+      let locVal = "—";
+      if (s.latitude != null && s.longitude != null) {
+        const lat = Number(s.latitude).toFixed(5);
+        const lng = Number(s.longitude).toFixed(5);
+        locVal = el("a", {
+          href: `https://maps.google.com/?q=${lat},${lng}`,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          textContent: `${lat}, ${lng}`,
+        });
+      }
+
+      const drivingSec = makeSection("Driving & Location", [
+        ["Gear", s.shift_state || "—"],
+        ["Speed", fmtSpeed(s.speed)],
+        ["Power", v.power_kw != null ? `${Math.round(v.power_kw)} kW` : "—"],
+        ["Odometer", fmtDistance(s.odometer, 1)],
+        ["Heading", s.heading != null ? `${Math.round(s.heading)}°` : "—"],
+        ["Location", locVal],
+        ["Pack V / A", (s.pack_voltage != null || s.pack_current != null)
+          ? `${fmtNum(s.pack_voltage, 1, "V")} / ${fmtNum(s.pack_current, 1, "A")}`
+          : "—"],
+      ]);
+
+      const chargingSec = makeSection("Battery & Charging", [
+        ["Charging State", s.charging_state || "—"],
+        ["Charger Power", v.charger_power_kw != null ? `${v.charger_power_kw} kW` : "—"],
+        ["Voltage / Amps", (s.charger_voltage != null || s.charge_amps != null)
+          ? `${fmtNum(s.charger_voltage, 0, "V")} / ${fmtNum(s.charge_amps, 0, "A")}${s.charger_phases ? ` (${s.charger_phases}φ)` : ""}`
+          : "—"],
+        ["Energy Added", v.charge_energy_added_kwh ? fmtNum(v.charge_energy_added_kwh, 2, "kWh") : "—"],
+        ["Time to Full", s.time_to_full_charge != null ? fmtNum(s.time_to_full_charge, 1, "h") : "—"],
+        ["Est. Range", fmtDistance(s.est_range, 0)],
+        ["Charge Port", s.charge_port_door_open != null
+          ? `${s.charge_port_door_open ? "Open" : "Closed"}${s.charge_port_latch ? ` (${s.charge_port_latch})` : ""}`
+          : "—"],
+        ["Fast Charger", s.fast_charger_present ? (s.fast_charger_type || "Yes") : fmtBool(s.fast_charger_present)],
+        ["Battery Heater", fmtBool(s.battery_heater_on, "On", "Off")],
+      ]);
+
+      const climateSec = makeSection("Climate", [
+        ["HVAC", fmtBool(s.is_climate_on, "On", "Off")],
+        ["Inside Temp", fmtNum(s.inside_temp, 1, "°C")],
+        ["Outside Temp", fmtNum(s.outside_temp, 1, "°C")],
+        ["Driver Target", fmtNum(s.driver_temp_setting, 1, "°C")],
+        ["Passenger Target", fmtNum(s.passenger_temp_setting, 1, "°C")],
+        ["Preconditioning", fmtBool(s.preconditioning_enabled, "On", "Off")],
+      ]);
+
+      const stateSec = makeSection("Vehicle State & TPMS", [
+        ["Locked", fmtBool(s.locked, "Locked", "Unlocked")],
+        ["Sentry Mode", fmtBool(s.sentry_mode, "Active", "Off")],
+        ["Doors", fmtDoors(s.doors)],
+        ["Windows", fmtWindows(s)],
+        ["TPMS FL / FR", `${fmtPressure(s.tpms_pressure_fl)} · ${fmtPressure(s.tpms_pressure_fr)}`],
+        ["TPMS RL / RR", `${fmtPressure(s.tpms_pressure_rl)} · ${fmtPressure(s.tpms_pressure_rr)}`],
+        ["Firmware", s.car_version || "—"],
+        ["Update", s.software_update_version || "Up to date"],
+        ["Spec", [s.car_type, s.trim_badging, s.exterior_color, s.wheel_type].filter(Boolean).join(" · ") || "—"],
+      ]);
+
+      // Expandable raw JSON
+      const rawDetails = el("details");
+      if (openJsonVins.has(v.vin)) rawDetails.open = true;
+      rawDetails.addEventListener("toggle", () => {
+        if (rawDetails.open) openJsonVins.add(v.vin);
+        else openJsonVins.delete(v.vin);
+      });
+      const copyBtn = el("button", { type: "button", textContent: "Copy JSON" });
+      const pretty = JSON.stringify(v, null, 2);
+      copyBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        navigator.clipboard?.writeText(pretty).then(() => {
+          copyBtn.textContent = "Copied!";
+          setTimeout(() => { copyBtn.textContent = "Copy JSON"; }, 1200);
+        });
+      });
+      const summary = el("summary", {}, el("span", { textContent: "Raw Cached Snapshot (JSON)" }), copyBtn);
+      rawDetails.appendChild(summary);
+      rawDetails.appendChild(el("pre", { textContent: pretty }));
+
+      return el(
+        "article",
+        { className: "vehicle-card" },
+        header,
+        batteryWrap,
+        el("div", { className: "sections" }, drivingSec, chargingSec, climateSec, stateSec),
+        rawDetails
+      );
+    }
+
+    async function refresh() {
+      try {
+        const resp = await fetch("/debug/state", { cache: "no-store" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+
+        errorBanner.hidden = true;
+
+        const zmqPill = document.getElementById("zmq-pill");
+        zmqPill.textContent = data.zmq_connected ? "ZMQ Connected" : "ZMQ Disconnected";
+        zmqPill.className = `pill ${data.zmq_connected ? "pill-ok" : "pill-err"}`;
+
+        document.getElementById("uptime-text").textContent = fmtUptime(data.uptime_seconds);
+        document.getElementById("last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+
+        document.getElementById("stat-endpoint").textContent = data.zmq_endpoint || "—";
+        document.getElementById("stat-received").textContent = String(data.stats?.messages_received ?? 0);
+        document.getElementById("stat-published").textContent = String(data.stats?.messages_published ?? 0);
+        const errEl = document.getElementById("stat-errors");
+        const errCount = data.stats?.decode_errors ?? 0;
+        errEl.textContent = String(errCount);
+        errEl.style.color = errCount > 0 ? "var(--err-text)" : "";
+        document.getElementById("stat-subs").textContent = String(data.stats?.active_subscribers ?? 0);
+        const vehicles = data.vehicles || [];
+        document.getElementById("stat-vehicles").textContent = String(vehicles.length);
+
+        vehiclesContainer.replaceChildren();
+        if (vehicles.length === 0) {
+          vehiclesContainer.appendChild(
+            el(
+              "div",
+              { className: "empty" },
+              "No vehicles cached yet. Waiting for the first telemetry packet from fleet-telemetry (wake the car or open a door to trigger an update)."
+            )
+          );
+        } else {
+          for (const v of vehicles) {
+            vehiclesContainer.appendChild(renderVehicle(v));
+          }
+        }
+      } catch (err) {
+        errorBanner.textContent = `Failed to load bridge state: ${err.message}`;
+        errorBanner.hidden = false;
+      }
+    }
+
+    refreshBtn.addEventListener("click", refresh);
+    setInterval(() => {
+      if (autoCheckbox.checked && !document.hidden) refresh();
+    }, 5000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && autoCheckbox.checked) refresh();
+    });
+    refresh();
+  </script>
+</body>
+</html>

@@ -2,8 +2,10 @@ package wsserver
 
 import (
 	"context"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
@@ -14,6 +16,9 @@ import (
 	"github.com/88lexd/tesla-telemetry-bridge/internal/state"
 	"github.com/gorilla/websocket"
 )
+
+//go:embed dashboard.html
+var dashboardHTML []byte
 
 // ReadinessProvider reports whether upstream ZMQ connectivity is active.
 type ReadinessProvider interface {
@@ -80,10 +85,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/1/vehicles", s.handleVehicles)
 	mux.HandleFunc("/api/1/vehicles/", s.handleVehicleSubpath)
 
-	// Health & diagnostics
+	// Health, diagnostics, Prometheus metrics & built-in HTML status dashboard
+	mux.HandleFunc("/", s.handleDashboard)
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/debug/state", s.handleDebugState)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	return mux
 }
 
@@ -680,4 +688,176 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(dashboardHTML)
+	}
+}
+
+func (s *Server) handleDebugState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	type vehicleDebug struct {
+		ID                   int64                 `json:"id"`
+		VIN                  string                `json:"vin"`
+		DisplayName          string                `json:"display_name"`
+		State                string                `json:"state"`
+		PowerKW              *float64              `json:"power_kw,omitempty"`
+		ChargerPowerKW       *int                  `json:"charger_power_kw,omitempty"`
+		ChargeEnergyAddedKWh float64               `json:"charge_energy_added_kwh"`
+		Snapshot             state.VehicleSnapshot `json:"snapshot"`
+	}
+
+	type debugStateResponse struct {
+		UptimeSeconds     float64        `json:"uptime_seconds"`
+		ZMQEndpoint       string         `json:"zmq_endpoint"`
+		ZMQConnected      bool           `json:"zmq_connected"`
+		SleepGraceSeconds float64        `json:"sleep_grace_seconds"`
+		Stats             state.HubStats `json:"stats"`
+		Vehicles          []vehicleDebug `json:"vehicles"`
+	}
+
+	now := time.Now().UTC()
+	grace := s.hub.SleepGracePeriod()
+	snaps := s.hub.ListVehicles()
+
+	vehicles := make([]vehicleDebug, 0, len(snaps))
+	for _, snap := range snaps {
+		var powerPtr *float64
+		if kw, ok := snap.PowerKW(); ok {
+			powerPtr = &kw
+		}
+		vehicles = append(vehicles, vehicleDebug{
+			ID:                   snap.ID,
+			VIN:                  snap.VIN,
+			DisplayName:          snap.DisplayName(),
+			State:                snap.EffectiveState(now, grace),
+			PowerKW:              powerPtr,
+			ChargerPowerKW:       snap.ChargerPowerKW(),
+			ChargeEnergyAddedKWh: snap.ChargeEnergyAddedKWh(),
+			Snapshot:             snap,
+		})
+	}
+
+	resp := debugStateResponse{
+		UptimeSeconds:     time.Since(s.startedAt).Seconds(),
+		SleepGraceSeconds: grace.Seconds(),
+		Stats:             s.hub.Stats(),
+		Vehicles:          vehicles,
+	}
+	if s.readiness != nil {
+		resp.ZMQEndpoint = s.readiness.Endpoint()
+		resp.ZMQConnected = s.readiness.Connected()
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	now := time.Now().UTC()
+	grace := s.hub.SleepGracePeriod()
+	stats := s.hub.Stats()
+	snaps := s.hub.ListVehicles()
+
+	zmqConnected := 0
+	if s.readiness != nil && s.readiness.Connected() {
+		zmqConnected = 1
+	}
+
+	var b strings.Builder
+	b.WriteString("# HELP tesla_bridge_up Whether the tesla-telemetry-bridge HTTP server is running.\n")
+	b.WriteString("# TYPE tesla_bridge_up gauge\n")
+	b.WriteString("tesla_bridge_up 1\n")
+
+	b.WriteString("# HELP tesla_bridge_uptime_seconds Seconds since bridge process started.\n")
+	b.WriteString("# TYPE tesla_bridge_uptime_seconds gauge\n")
+	fmt.Fprintf(&b, "tesla_bridge_uptime_seconds %.3f\n", time.Since(s.startedAt).Seconds())
+
+	b.WriteString("# HELP tesla_bridge_zmq_connected Whether the upstream ZMQ subscriber is connected (1=connected, 0=disconnected).\n")
+	b.WriteString("# TYPE tesla_bridge_zmq_connected gauge\n")
+	fmt.Fprintf(&b, "tesla_bridge_zmq_connected %d\n", zmqConnected)
+
+	b.WriteString("# HELP tesla_bridge_messages_received_total Total ZMQ telemetry and connectivity messages received.\n")
+	b.WriteString("# TYPE tesla_bridge_messages_received_total counter\n")
+	fmt.Fprintf(&b, "tesla_bridge_messages_received_total %d\n", stats.MessagesReceived)
+
+	b.WriteString("# HELP tesla_bridge_messages_published_total Total WebSocket data:update frames published.\n")
+	b.WriteString("# TYPE tesla_bridge_messages_published_total counter\n")
+	fmt.Fprintf(&b, "tesla_bridge_messages_published_total %d\n", stats.MessagesPublished)
+
+	b.WriteString("# HELP tesla_bridge_decode_errors_total Total ZMQ payload decode errors.\n")
+	b.WriteString("# TYPE tesla_bridge_decode_errors_total counter\n")
+	fmt.Fprintf(&b, "tesla_bridge_decode_errors_total %d\n", stats.DecodeErrors)
+
+	b.WriteString("# HELP tesla_bridge_ws_subscribers Active TeslaMate WebSocket vehicle subscriptions.\n")
+	b.WriteString("# TYPE tesla_bridge_ws_subscribers gauge\n")
+	fmt.Fprintf(&b, "tesla_bridge_ws_subscribers %d\n", stats.ActiveSubscribers)
+
+	b.WriteString("# HELP tesla_bridge_vehicles_tracked Number of vehicles cached in the bridge.\n")
+	b.WriteString("# TYPE tesla_bridge_vehicles_tracked gauge\n")
+	fmt.Fprintf(&b, "tesla_bridge_vehicles_tracked %d\n", len(snaps))
+
+	if len(snaps) > 0 {
+		b.WriteString("# HELP tesla_bridge_vehicle_online Effective vehicle connectivity state (1=online, 0=asleep).\n")
+		b.WriteString("# TYPE tesla_bridge_vehicle_online gauge\n")
+		for _, snap := range snaps {
+			online := 0
+			if snap.EffectiveState(now, grace) == "online" {
+				online = 1
+			}
+			fmt.Fprintf(&b, "tesla_bridge_vehicle_online{vin=%q} %d\n", snap.VIN, online)
+		}
+
+		b.WriteString("# HELP tesla_bridge_vehicle_last_update_timestamp_seconds Unix timestamp of last telemetry update for a vehicle.\n")
+		b.WriteString("# TYPE tesla_bridge_vehicle_last_update_timestamp_seconds gauge\n")
+		for _, snap := range snaps {
+			if !snap.UpdatedAt.IsZero() {
+				fmt.Fprintf(&b, "tesla_bridge_vehicle_last_update_timestamp_seconds{vin=%q} %d\n", snap.VIN, snap.UpdatedAt.Unix())
+			}
+		}
+
+		b.WriteString("# HELP tesla_bridge_vehicle_battery_level_percent Cached battery state of charge percentage.\n")
+		b.WriteString("# TYPE tesla_bridge_vehicle_battery_level_percent gauge\n")
+		for _, snap := range snaps {
+			if lvl := snap.EffectiveBatteryLevel(); lvl != nil {
+				fmt.Fprintf(&b, "tesla_bridge_vehicle_battery_level_percent{vin=%q} %.2f\n", snap.VIN, *lvl)
+			}
+		}
+
+		b.WriteString("# HELP tesla_bridge_vehicle_odometer_miles Cached vehicle odometer in miles.\n")
+		b.WriteString("# TYPE tesla_bridge_vehicle_odometer_miles gauge\n")
+		for _, snap := range snaps {
+			if snap.Odometer != nil {
+				fmt.Fprintf(&b, "tesla_bridge_vehicle_odometer_miles{vin=%q} %.2f\n", snap.VIN, *snap.Odometer)
+			}
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }

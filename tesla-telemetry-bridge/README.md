@@ -116,13 +116,16 @@ To allow an unmodified TeslaMate deployment to run 100% from Fleet Telemetry (no
 
 ## HTTP Endpoints
 
+- `GET /` — Built-in auto-refreshing HTML status dashboard (ZMQ status, metrics, live & cached vehicle telemetry even while asleep, and expandable raw JSON inspector)
+- `GET /debug/state` — Full JSON bridge status + cached per-VIN snapshots (works even while the car is asleep)
+- `GET /metrics` — Prometheus exposition metrics (`tesla_bridge_zmq_connected`, `tesla_bridge_messages_received_total`, `tesla_bridge_vehicle_online`, etc.)
+- `GET /status` — Lightweight JSON diagnostics (uptime, ZMQ connection state, message/error counts, active subscribers, tracked VINs & online/asleep state)
+- `GET /healthz` — Liveness probe (returns `200 OK`)
+- `GET /readyz` — Readiness probe (returns `200 OK` when ZMQ is connected, `503 Service Unavailable` when disconnected)
 - `ws://<host>:4460/streaming/` — TeslaMate legacy WebSocket streaming endpoint (`TESLA_WSS_HOST`)
 - `POST /oauth2/v3/token` (and `POST /oauth/token`) — Local OAuth token endpoint (`TESLA_AUTH_HOST` + `TESLA_AUTH_PATH=/oauth2/v3`)
 - `GET /token` — Returns a ready-to-paste local JWT & refresh token for TeslaMate's initial Sign In screen
-- `GET /api/1/vehicles`, `GET /api/1/vehicles/{id}`, `GET /api/1/vehicles/{id}/vehicle_data` — Local Tesla REST API (`TESLA_API_HOST`) synthesized from cached Fleet Telemetry + connectivity state
-- `GET /healthz` — Liveness probe (returns `200 OK`)
-- `GET /readyz` — Readiness probe (returns `200 OK` when ZMQ is connected, `503 Service Unavailable` when disconnected)
-- `GET /status` — JSON diagnostics (uptime, ZMQ connection state, message/error counts, active subscribers, tracked VINs & online/asleep state)
+- `GET /api/1/products`, `GET /api/1/vehicles`, `GET /api/1/vehicles/{id}`, `GET /api/1/vehicles/{id}/vehicle_data` — Local Tesla REST API (`TESLA_API_HOST`) synthesized from cached Fleet Telemetry + connectivity state
 
 ## Quick Start with `Makefile`
 
@@ -137,8 +140,8 @@ Common overrides (defaults shown):
 
 ```bash
 make run ZMQ_ENDPOINT=tcp://digi-ocean:5555 LOG_LEVEL=debug
-make docker-build IMAGE_TAG=v0.2.2
-make docker-push IMAGE_TAG=v0.2.2
+make docker-build IMAGE_TAG=v0.3.0
+make docker-push IMAGE_TAG=v0.3.0
 ```
 
 ## Local Development & Testing
@@ -174,17 +177,17 @@ Tag with a semantic version (matching the Helm chart `values.yaml`) as well as `
 ```bash
 cd /home/alex/code/git/go/tesla-telemetry-bridge
 
-# Build for the current host architecture (defaults to IMAGE_TAG=v0.2.2)
+# Build for the current host architecture (defaults to IMAGE_TAG=v0.3.0)
 make docker-build
 
 # Or specify a new tag
-make docker-build IMAGE_TAG=v0.2.2
+make docker-build IMAGE_TAG=v0.3.0
 ```
 
 > **Building & pushing for Multi-Arch (e.g. `linux/amd64,linux/arm64`):**
 > ```bash
 > docker login
-> make docker-buildx-push IMAGE_TAG=v0.2.2
+> make docker-buildx-push IMAGE_TAG=v0.3.0
 > ```
 
 ### 2. Smoke-Test the Built Container Locally
@@ -211,7 +214,7 @@ docker login
 make docker-push
 
 # Or for a specific version
-make docker-push IMAGE_TAG=v0.2.2
+make docker-push IMAGE_TAG=v0.3.0
 ```
 
 Once pushed, the image will be available at:
