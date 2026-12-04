@@ -152,6 +152,62 @@ func TestLocalAuthAndRestAPI(t *testing.T) {
 	if resp.StatusCode != http.StatusRequestTimeout {
 		t.Fatalf("expected 408 when asleep, got %d", resp.StatusCode)
 	}
+
+	// 5. GET / serves the HTML dashboard; unknown path returns 404.
+	dashResp, err := http.Get(ts.URL + "/")
+	if err != nil || dashResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / failed: err=%v status=%v", err, dashResp)
+	}
+	dashBody, _ := io.ReadAll(dashResp.Body)
+	_ = dashResp.Body.Close()
+	if !strings.Contains(dashResp.Header.Get("Content-Type"), "text/html") || !strings.Contains(string(dashBody), "Tesla Telemetry Bridge") {
+		t.Fatalf("unexpected dashboard response: ct=%q", dashResp.Header.Get("Content-Type"))
+	}
+
+	notFoundResp, err := http.Get(ts.URL + "/does-not-exist")
+	if err != nil || notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown path, got err=%v status=%v", err, notFoundResp)
+	}
+	_ = notFoundResp.Body.Close()
+
+	// 6. GET /debug/state still returns the cached vehicle snapshot even while asleep!
+	dbgResp, err := http.Get(ts.URL + "/debug/state")
+	if err != nil || dbgResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /debug/state failed: err=%v status=%v", err, dbgResp)
+	}
+	var dbgData struct {
+		ZMQConnected bool `json:"zmq_connected"`
+		Vehicles     []struct {
+			VIN   string `json:"vin"`
+			State string `json:"state"`
+		} `json:"vehicles"`
+	}
+	if err := json.NewDecoder(dbgResp.Body).Decode(&dbgData); err != nil {
+		t.Fatalf("decode /debug/state: %v", err)
+	}
+	_ = dbgResp.Body.Close()
+	if !dbgData.ZMQConnected || len(dbgData.Vehicles) != 1 || dbgData.Vehicles[0].VIN != vin || dbgData.Vehicles[0].State != "asleep" {
+		t.Fatalf("unexpected /debug/state payload: %+v", dbgData)
+	}
+
+	// 7. GET /metrics exposes Prometheus metrics.
+	metResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil || metResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics failed: err=%v status=%v", err, metResp)
+	}
+	metBody, _ := io.ReadAll(metResp.Body)
+	_ = metResp.Body.Close()
+	metText := string(metBody)
+	for _, want := range []string{
+		"tesla_bridge_up 1",
+		"tesla_bridge_zmq_connected 1",
+		fmt.Sprintf(`tesla_bridge_vehicle_online{vin="%s"} 0`, vin),
+		fmt.Sprintf(`tesla_bridge_vehicle_battery_level_percent{vin="%s"} 77.00`, vin),
+	} {
+		if !strings.Contains(metText, want) {
+			t.Fatalf("missing metric %q in /metrics:\n%s", want, metText)
+		}
+	}
 }
 
 func TestWebSocketStreamingProtocol(t *testing.T) {
