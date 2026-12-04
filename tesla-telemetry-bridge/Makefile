@@ -1,5 +1,5 @@
 IMAGE_REPO   ?= 88lexd/tesla-telemetry-bridge
-IMAGE_TAG    ?= v0.2.1
+IMAGE_TAG    ?= v0.2.2
 PLATFORMS    ?= linux/amd64,linux/arm64
 ZMQ_ENDPOINT ?= tcp://digi-ocean:5555
 LISTEN_ADDR  ?= :4460

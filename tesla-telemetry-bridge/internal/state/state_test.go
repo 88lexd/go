@@ -49,7 +49,7 @@ func TestHubMergeAndFormatCSV(t *testing.T) {
 
 	snap := <-ch
 	got := snap.FormatCSV(DefaultColumns)
-	want := "1764846001000,62,12345.67,78,,185,-33.868800,151.209300,19,D,245.5,230.1,185"
+	want := "1764846001000,62,12345.67,78,,185,-33.868800,151.209300,19,D,246,230,185"
 	if got != want {
 		t.Fatalf("FormatCSV() =\n  %s\nwant:\n  %s", got, want)
 	}

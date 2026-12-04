@@ -76,6 +76,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/token", s.handleLocalTokenHelper)
 
 	// Local Tesla REST API endpoints (TESLA_API_HOST)
+	mux.HandleFunc("/api/1/products", s.handleVehicles)
 	mux.HandleFunc("/api/1/vehicles", s.handleVehicles)
 	mux.HandleFunc("/api/1/vehicles/", s.handleVehicleSubpath)
 
@@ -117,6 +118,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		"id_token":      jwt,
 		"refresh_token": "NA_local-telemetry-bridge-refresh-token",
 		"expires_in":    28800,
+		"created_at":    time.Now().UTC().Unix(),
 		"token_type":    "Bearer",
 	})
 }
@@ -297,6 +299,7 @@ func buildVehicleData(snap state.VehicleSnapshot, now time.Time, grace time.Dura
 		"ideal_battery_range":           snap.IdealRange,
 		"scheduled_charging_start_time": nil,
 		"time_to_full_charge":           snap.TimeToFullCharge,
+		"timestamp":                     ts.UnixMilli(),
 		"usable_battery_level":          roundFloatPtr(snap.EffectiveBatteryLevel()),
 	}
 
@@ -307,9 +310,11 @@ func buildVehicleData(snap state.VehicleSnapshot, now time.Time, grace time.Dura
 		"is_preconditioning":     derefBool(snap.PreconditioningEnabled),
 		"outside_temp":           snap.OutsideTemp,
 		"passenger_temp_setting": snap.PassengerTempSetting,
+		"timestamp":              ts.UnixMilli(),
 	}
 
 	driveState := map[string]any{
+		"gps_as_of":   ts.Unix(),
 		"heading":     roundFloatPtr(snap.Heading),
 		"latitude":    snap.Latitude,
 		"longitude":   snap.Longitude,
@@ -327,6 +332,7 @@ func buildVehicleData(snap state.VehicleSnapshot, now time.Time, grace time.Dura
 	vehicleConfig := map[string]any{
 		"car_type":       snap.CarType,
 		"exterior_color": snap.ExteriorColor,
+		"timestamp":      ts.UnixMilli(),
 		"trim_badging":   snap.TrimBadging,
 		"wheel_type":     snap.WheelType,
 	}
@@ -353,6 +359,7 @@ func buildVehicleData(snap state.VehicleSnapshot, now time.Time, grace time.Dura
 			"status":  swStatus,
 			"version": swVersion,
 		},
+		"timestamp":        ts.UnixMilli(),
 		"tpms_pressure_fl": snap.TpmsPressureFl,
 		"tpms_pressure_fr": snap.TpmsPressureFr,
 		"tpms_pressure_rl": snap.TpmsPressureRl,

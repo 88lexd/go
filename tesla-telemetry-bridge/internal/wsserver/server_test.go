@@ -88,6 +88,13 @@ func TestLocalAuthAndRestAPI(t *testing.T) {
 		VehicleName:  &name,
 	})
 
+	// 2b. Verify GET /api/1/products (used by TeslaMate 4.x) returns the same vehicle list.
+	prodResp, err := http.Get(ts.URL + "/api/1/products")
+	if err != nil || prodResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/1/products failed: err=%v status=%v", err, prodResp)
+	}
+	_ = prodResp.Body.Close()
+
 	resp, err = http.Get(ts.URL + "/api/1/vehicles")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/1/vehicles failed: err=%v status=%v", err, resp)

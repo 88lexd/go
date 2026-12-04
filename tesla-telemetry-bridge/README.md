@@ -137,8 +137,8 @@ Common overrides (defaults shown):
 
 ```bash
 make run ZMQ_ENDPOINT=tcp://digi-ocean:5555 LOG_LEVEL=debug
-make docker-build IMAGE_TAG=v0.2.1
-make docker-push IMAGE_TAG=v0.2.1
+make docker-build IMAGE_TAG=v0.2.2
+make docker-push IMAGE_TAG=v0.2.2
 ```
 
 ## Local Development & Testing
@@ -174,17 +174,17 @@ Tag with a semantic version (matching the Helm chart `values.yaml`) as well as `
 ```bash
 cd /home/alex/code/git/go/tesla-telemetry-bridge
 
-# Build for the current host architecture (defaults to IMAGE_TAG=v0.2.1)
+# Build for the current host architecture (defaults to IMAGE_TAG=v0.2.2)
 make docker-build
 
 # Or specify a new tag
-make docker-build IMAGE_TAG=v0.2.1
+make docker-build IMAGE_TAG=v0.2.2
 ```
 
 > **Building & pushing for Multi-Arch (e.g. `linux/amd64,linux/arm64`):**
 > ```bash
 > docker login
-> make docker-buildx-push IMAGE_TAG=v0.2.1
+> make docker-buildx-push IMAGE_TAG=v0.2.2
 > ```
 
 ### 2. Smoke-Test the Built Container Locally
@@ -211,7 +211,7 @@ docker login
 make docker-push
 
 # Or for a specific version
-make docker-push IMAGE_TAG=v0.2.1
+make docker-push IMAGE_TAG=v0.2.2
 ```
 
 Once pushed, the image will be available at:

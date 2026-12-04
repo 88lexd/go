@@ -328,9 +328,9 @@ func (s VehicleSnapshot) FormatCSV(columns []string) string {
 				parts = append(parts, "")
 			}
 		case "range":
-			parts = append(parts, formatFloat(s.EffectiveRange(), 1))
+			parts = append(parts, formatRoundedInt(s.EffectiveRange()))
 		case "est_range":
-			parts = append(parts, formatFloat(s.EstRange, 1))
+			parts = append(parts, formatRoundedInt(s.EstRange))
 		default:
 			parts = append(parts, "")
 		}
@@ -772,13 +772,27 @@ func (h *Hub) GetVehicle(idOrVIN string) (VehicleSnapshot, bool) {
 	return VehicleSnapshot{}, false
 }
 
-// Subscribe registers a listener for a VIN and returns the update channel,
-// an unsubscribe function, and the current snapshot (if one has been received).
-func (h *Hub) Subscribe(vin string) (<-chan VehicleSnapshot, func(), *VehicleSnapshot) {
-	v := strings.ToUpper(strings.TrimSpace(vin))
+// Subscribe registers a listener for a VIN or numeric vehicle ID and returns
+// the update channel, an unsubscribe function, and the current snapshot (if any).
+func (h *Hub) Subscribe(idOrVIN string) (<-chan VehicleSnapshot, func(), *VehicleSnapshot) {
+	key := strings.TrimSpace(idOrVIN)
+	v := strings.ToUpper(key)
+	parsedID, isNum := strconv.ParseInt(key, 10, 64)
+
 	ch := make(chan VehicleSnapshot, 16)
 
 	h.mu.Lock()
+	// If the client subscribed using a numeric vehicle_id (TESLA_WSS_USE_VIN unset),
+	// resolve it to the canonical VIN key.
+	if isNum == nil {
+		for vin, snap := range h.snapshots {
+			if snap.ID == parsedID {
+				v = vin
+				break
+			}
+		}
+	}
+
 	h.nextSubID++
 	id := h.nextSubID
 	if h.subscribers[v] == nil {
