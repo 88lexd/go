@@ -1,0 +1,8 @@
+.git
+.gitignore
+README.md
+bin/
+dist/
+*.test
+*.out
+coverage.txt
